@@ -1,0 +1,52 @@
+# An unique identifier for the head node and workers of this cluster.
+cluster_name: carbon-extraction
+max_workers: 11
+upscaling_speed: 2
+
+idle_timeout_minutes: 11
+provider:
+    type: aws
+    region: us-west-2
+    cache_stopped_nodes: False
+    security_group:
+        GroupName: ray_client_security_group
+        IpPermissions:
+              - FromPort: 10001
+                ToPort: 10001
+                IpProtocol: TCP
+                IpRanges:
+                    # This will enable inbound access from ALL IPv4 addresses.
+                    - CidrIp: 0.0.0.0/0
+
+auth:
+    ssh_user: ubuntu
+
+available_node_types:
+    ray.head.default:
+        node_config:
+          InstanceType: r7i.2xlarge
+          ImageId: ami-<ID>
+          IamInstanceProfile:
+                Arn: arn:aws:iam::<ID>:instance-profile/ray-autoscaler-with-sqs
+        resources: {"CPU": 2}
+    ray.worker.default:
+        node_config:
+            InstanceType: r7i.2xlarge
+            ImageId: ami-<ID>
+            IamInstanceProfile:
+                Arn: arn:aws:iam::<ID>:instance-profile/ray-autoscaler-with-sqs
+        resources: {"CPU": 2}
+
+# Specify the node type of the head node (as configured above).
+head_node_type: ray.head.default
+
+worker_setup_commands:
+    - pip install -U 'ray[default]'
+
+head_setup_commands:
+    - pip install -U 'ray[default]'
+
+setup_commands:
+    - pip install -U 'ray[default]'
+    - yes | pip install boto3
+    - git clone https://<SECRET>:@github.com/ctrees-products/carbon-pipeline carbonpipeline

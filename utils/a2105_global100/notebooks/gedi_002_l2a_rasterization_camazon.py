@@ -1,0 +1,494 @@
+# import modules
+import glob
+import os
+import random
+import subprocess
+import sys
+import time
+
+import dask
+import numpy as np
+import pandas as pd
+import requests as r
+import rioxarray
+import urllib3
+from joblib import Parallel, delayed
+from tqdm import tqdm
+
+sys.path.append('/access-jpl-xu-sagemaker-01/codes/a2105_global100')
+from a2105_global100.gedi_functions import field_lidar_overlap
+from a2105_global100.ml_functions import reorganize_block_data
+
+urllib3.disable_warnings(urllib3.exceptions.InsecureRequestWarning)
+
+
+def footprint_to_pixel(block_id, chunksize, path_tif, df2_path, dist, out_name):
+    arr_patch, y1, x1, crs = reorganize_block_data(
+        block_id,
+        chunksize,
+        path_tif,
+        bands=[0, ],
+        patchsize=(1, 1),
+        strides=(1, 1),
+    )
+    arr_table = arr_patch.numpy().reshape(-1, arr_patch.shape[-1])
+    print(arr_table.shape)
+    start = time.time()
+    miny = np.min(arr_table[:, -2]) - dist
+    maxy = np.max(arr_table[:, -2]) + dist
+    minx = np.min(arr_table[:, -1]) - dist
+    maxx = np.max(arr_table[:, -1]) + dist
+
+    files = glob.glob(df2_path)
+    n_rand = np.arange(len(files))
+    # np.random.shuffle(n_rand)
+    df2_lst = Parallel(n_jobs=1, prefer='threads')(
+        delayed(read_multi_pqt)(
+            files[i_rand], minx, miny, maxx, maxy
+            # ) for i_rand in n_rand
+        ) for i_rand in tqdm(n_rand, desc="Read pqt")
+    )
+    # df2_lst = []
+    # for file in files:
+    #     df2b = pd.read_parquet(file)
+    #     df2b = df2b[(df2b['lon'] >= minx) & (df2b['lon'] < maxx)]
+    #     df2b = df2b[(df2b['lat'] >= miny) & (df2b['lat'] < maxy)]
+    #     df2_lst.append(df2b)
+    df2 = pd.concat(df2_lst, axis=0, ignore_index=True)
+
+    print(time.time() - start)
+    print(df2.shape)
+    df3 = field_lidar_overlap(df2, arr_table[:, -2:], yx_col1=['lat', 'lon'],
+                              max_distance=dist, p=2, thres=2,
+                              metrics=['mean', 'max'], keep_shape2=False)
+    df3.to_parquet(f"{out_name}_{block_id[0]}_{block_id[1]}.pqt")
+
+
+def footprint_to_grids_power(block_id, chunksize, path_tif, df2_path, dist, out_name):
+    """
+    Check granules from daac
+    :param block_id:
+    :param chunksize:
+    :param path_tif:
+    :param df2_path:
+    :param dist:
+    :param out_name:
+    :return:
+    """
+    if os.path.isfile(f"{out_name}_{block_id[0]}_{block_id[1]}.pqt"):
+        pass
+    else:
+        arr_patch, y1, x1, crs = reorganize_block_data(
+            block_id,
+            chunksize,
+            path_tif,
+            bands=[0, ],
+            patchsize=(1, 1),
+            strides=(1, 1),
+        )
+        arr_table = arr_patch.numpy().reshape(-1, arr_patch.shape[-1])
+        # print(arr_table.shape)
+        # start = time.time()
+        miny = np.min(arr_table[:, -2]) - dist
+        maxy = np.max(arr_table[:, -2]) + dist
+        minx = np.min(arr_table[:, -1]) - dist
+        maxx = np.max(arr_table[:, -1]) + dist
+
+        bbox = f'{minx},{miny},{maxx},{maxy}'
+        cmr = "https://cmr.earthdata.nasa.gov/search/granules.json?pretty=true&provider=LPDAAC_ECS&page_size=2000&concept_id="
+        concept_ids = {'GEDI01_B.002': 'C1908344278-LPDAAC_ECS',
+                       'GEDI02_A.002': 'C1908348134-LPDAAC_ECS',
+                       'GEDI02_B.002': 'C1908350066-LPDAAC_ECS'}
+        page = 1
+        bbox = bbox.replace(' ', '')
+        cmr_json = r.get(f"{cmr}{concept_ids['GEDI02_A.002']}&bounding_box={bbox}&pageNum={page}").json()
+        if 'feed' in cmr_json:
+            cmr_response = cmr_json['feed']['entry']
+            while len(cmr_response) % 2000 == 0:
+                page += 1
+                cmr_json = r.get(f"{cmr}{concept_ids['GEDI02_A.002']}&bounding_box={bbox}&pageNum={page}").json()
+                if 'feed' in cmr_json:
+                    cmr_response += cmr_json['feed']['entry']
+                else:
+                    break
+        else:
+            cmr_response = []
+
+        if len(cmr_response) > 0:
+            # h5_lst = [f"{df2_path}/Default_{os.path.splitext(i_file['producer_granule_id'])[0]}.pqt" for i_file in cmr_response]
+            h5_lst = [f"{df2_path}/Filtered_{os.path.splitext(i_file['producer_granule_id'])[0]}.pqt" for i_file in
+                      cmr_response]
+            n_rand = np.arange(len(h5_lst))
+            # np.random.shuffle(n_rand)
+            df2_lst = Parallel(n_jobs=2, prefer='threads')(
+                delayed(read_multi_pqt_power)(
+                    h5_lst[i_rand], minx, miny, maxx, maxy
+                ) for i_rand in n_rand
+                # ) for i_rand in tqdm(n_rand, desc="Read pqt")
+            )
+            # df2_lst = []
+            # for file in files:
+            #     df2b = pd.read_parquet(file)
+            #     df2b = df2b[(df2b['lon'] >= minx) & (df2b['lon'] < maxx)]
+            #     df2b = df2b[(df2b['lat'] >= miny) & (df2b['lat'] < maxy)]
+            #     df2_lst.append(df2b)
+            df2 = pd.concat(df2_lst, axis=0, ignore_index=True)
+
+            # print(time.time() - start)
+            # print(df2.shape)
+            if df2.shape[0] > 0:
+                df3 = field_lidar_overlap(df2, arr_table[:, -2:], yx_col1=['lat', 'lon'],
+                                          max_distance=dist, p=2, thres=3,
+                                          metrics=['mean', 'max'], keep_shape2=False)
+                if df3.shape[0] > 0:
+                    df3.to_parquet(f"{out_name}_{block_id[0]}_{block_id[1]}.pqt")
+
+
+def footprint_to_grids_coverage(block_id, chunksize, path_tif, df2_path, dist, out_name):
+    """
+    Check granules from daac
+    :param block_id:
+    :param chunksize:
+    :param path_tif:
+    :param df2_path:
+    :param dist:
+    :param out_name:
+    :return:
+    """
+    if os.path.isfile(f"{out_name}_{block_id[0]}_{block_id[1]}.pqt"):
+        pass
+    else:
+        arr_patch, y1, x1, crs = reorganize_block_data(
+            block_id,
+            chunksize,
+            path_tif,
+            bands=[0, ],
+            patchsize=(1, 1),
+            strides=(1, 1),
+        )
+        arr_table = arr_patch.numpy().reshape(-1, arr_patch.shape[-1])
+        # print(arr_table.shape)
+        # start = time.time()
+        miny = np.min(arr_table[:, -2]) - dist
+        maxy = np.max(arr_table[:, -2]) + dist
+        minx = np.min(arr_table[:, -1]) - dist
+        maxx = np.max(arr_table[:, -1]) + dist
+
+        bbox = f'{minx},{miny},{maxx},{maxy}'
+        cmr = "https://cmr.earthdata.nasa.gov/search/granules.json?pretty=true&provider=LPDAAC_ECS&page_size=2000&concept_id="
+        concept_ids = {'GEDI01_B.002': 'C1908344278-LPDAAC_ECS',
+                       'GEDI02_A.002': 'C1908348134-LPDAAC_ECS',
+                       'GEDI02_B.002': 'C1908350066-LPDAAC_ECS'}
+        page = 1
+        bbox = bbox.replace(' ', '')
+        cmr_json = r.get(f"{cmr}{concept_ids['GEDI02_A.002']}&bounding_box={bbox}&pageNum={page}").json()
+        if 'feed' in cmr_json:
+            cmr_response = cmr_json['feed']['entry']
+            while len(cmr_response) % 2000 == 0:
+                page += 1
+                cmr_json = r.get(f"{cmr}{concept_ids['GEDI02_A.002']}&bounding_box={bbox}&pageNum={page}").json()
+                if 'feed' in cmr_json:
+                    cmr_response += cmr_json['feed']['entry']
+                else:
+                    break
+        else:
+            cmr_response = []
+
+        if len(cmr_response) > 0:
+            # h5_lst = [f"{df2_path}/Default_{os.path.splitext(i_file['producer_granule_id'])[0]}.pqt" for i_file in cmr_response]
+            h5_lst = [f"{df2_path}/Filtered_{os.path.splitext(i_file['producer_granule_id'])[0]}.pqt" for i_file in
+                      cmr_response]
+            n_rand = np.arange(len(h5_lst))
+            # np.random.shuffle(n_rand)
+            df2_lst = Parallel(n_jobs=2, prefer='threads')(
+                delayed(read_multi_pqt_coverage)(
+                    h5_lst[i_rand], minx, miny, maxx, maxy
+                ) for i_rand in n_rand
+                # ) for i_rand in tqdm(n_rand, desc="Read pqt")
+            )
+            # df2_lst = []
+            # for file in files:
+            #     df2b = pd.read_parquet(file)
+            #     df2b = df2b[(df2b['lon'] >= minx) & (df2b['lon'] < maxx)]
+            #     df2b = df2b[(df2b['lat'] >= miny) & (df2b['lat'] < maxy)]
+            #     df2_lst.append(df2b)
+            df2 = pd.concat(df2_lst, axis=0, ignore_index=True)
+
+            # print(time.time() - start)
+            # print(df2.shape)
+            if df2.shape[0] > 0:
+                df3 = field_lidar_overlap(df2, arr_table[:, -2:], yx_col1=['lat', 'lon'],
+                                          max_distance=dist, p=2, thres=3,
+                                          metrics=['mean', 'max'], keep_shape2=False)
+                if df3.shape[0] > 0:
+                    df3.to_parquet(f"{out_name}_{block_id[0]}_{block_id[1]}.pqt")
+
+
+def read_multi_pqt(in_file, minx, miny, maxx, maxy):
+    df2b = pd.read_parquet(in_file)
+    # df2b = df2b[(df2b.index >= minx) & (df2b.index < maxx)]
+    df2b = df2b[(df2b['lon'] >= minx) & (df2b['lon'] < maxx)]
+    df2b = df2b[(df2b['lat'] >= miny) & (df2b['lat'] < maxy)]
+    df2b = df2b[df2b.modis_vcf >= 0]
+    # df2b = df2b.reset_index()
+    return df2b
+
+
+def read_multi_pqt_power(in_file, minx, miny, maxx, maxy):
+    try:
+        df2b = pd.read_parquet(in_file)
+        df2b = df2b[(df2b['lon'] >= minx) & (df2b['lon'] < maxx) &
+                    (df2b['lat'] >= miny) & (df2b['lat'] < maxy) &
+                    (df2b.modis_vcf >= 0) &
+                    (df2b.beam >= 5)]
+        return df2b
+    except Exception as e:
+        return pd.DataFrame([])
+
+
+def read_multi_pqt_coverage(in_file, minx, miny, maxx, maxy):
+    try:
+        df2b = pd.read_parquet(in_file)
+        df2b = df2b[(df2b['lon'] >= minx) & (df2b['lon'] < maxx) &
+                    (df2b['lat'] >= miny) & (df2b['lat'] < maxy) &
+                    (df2b.modis_vcf >= 0) &
+                    (df2b.beam < 5)]
+        return df2b
+    except Exception as e:
+        return pd.DataFrame([])
+
+
+def read_default_pqt(in_file, minx, miny, maxx, maxy):
+    try:
+        # print(in_file)
+        df2b = pd.read_parquet(in_file)
+        # df2b = df2b[['lat', 'lon', 'rh2', 'rh5', 'rh10', 'rh25', 'rh50', 'rh75', 'rh90', 'rh95', 'rh98',
+        #              'elev_lowest', 'elev_tandem', 'elev_srtm', 'elev_bias', 'num_modes', 'sensitivity', 'solar_elev',
+        #              'beam', 'channel', 'delta_time', 'shot_number',
+        #              'degrade_flag', 'surface_flag', 'landsat_vcf', 'modis_vcf', 'pft_class', 'region_class',
+        #              'urban_fraction', 'water_persistence', 'energy_total', 'energy_lowest_mean', 'energy_lowest_std',
+        #              'rh98_mean', 'rh98_std', 'selected_algo']]
+        # df2b = df2b[(df2b.index >= minx) & (df2b.index < maxx)]
+        df2b = df2b[(df2b['lon'] >= minx) & (df2b['lon'] < maxx)]
+        df2b = df2b[(df2b['lat'] >= miny) & (df2b['lat'] < maxy)]
+        # df2b = df2b[df2b.modis_vcf >= 0]
+        # df2b = df2b.reset_index()
+        return df2b
+    except Exception as e:
+        return pd.DataFrame([])
+        # print(e.__class__)
+        # print("------------------- h5 file corrupted -------------------")
+        # print(in_file)
+
+
+def footprint_to_dfoverlap(df1, df2_path, dist, out_name):
+    """
+    match lidar footprints (df2) to given locations in df1
+    :param df1: locations in lat (col: -2), lon (col: -1)
+    :param df2_path: path to dataframe(s) of lidar metrics
+    :param dist: radius to search around locations in df1
+    :param out_name: output file name prefix
+    :return:
+    """
+    start = time.time()
+    miny = np.min(df1.latitude) - dist
+    maxy = np.max(df1.latitude) + dist
+    minx = np.min(df1.longitude) - dist
+    maxx = np.max(df1.longitude) + dist
+    print(f"{miny}; {maxy}; {minx}; {maxx}")
+
+    files = glob.glob(df2_path)
+    df2_lst = Parallel(n_jobs=-1)(
+        delayed(read_multi_pqt)(
+            i_file, minx, miny, maxx, maxy
+        ) for i_file in tqdm(files)
+    )
+
+    # df2_lst = []
+    # for file in files:
+    #     print(file)
+    #     df2b = pd.read_parquet(file)
+    #     # df2b = df2b.loc[minx:maxx, :]
+    #     df2b = df2b[(df2b.index >= minx) & (df2b.index < maxx)]
+    #     df2b = df2b[(df2b['lat'] >= miny) & (df2b['lat'] < maxy)]
+    #     df2_lst.append(df2b)
+
+    df2 = pd.concat(df2_lst, axis=0, ignore_index=True)
+    print(time.time() - start)
+    df3 = field_lidar_overlap(df2, df1[['latitude', 'longitude', 'MCH']].values, yx_col1=['lat', 'lon'],
+                              max_distance=dist, p=2, thres=2,
+                              metrics=['mean', 'max'], keep_shape2=False)
+    print(df3.shape)
+    df3.to_parquet(f"{out_name}_df3.pqt")
+
+
+def footprint_to_dfoverlap_power(df1, df2_path, dist, out_name):
+    """
+    match lidar footprints (df2) to given locations in df1
+    :param df1: locations in lat (col: -2), lon (col: -1)
+    :param df2_path: path to dataframe(s) of lidar metrics
+    :param dist: radius to search around locations in df1
+    :param out_name: output file name prefix
+    :return:
+    """
+    start = time.time()
+    miny = np.min(df1.latitude) - dist
+    maxy = np.max(df1.latitude) + dist
+    minx = np.min(df1.longitude) - dist
+    maxx = np.max(df1.longitude) + dist
+    print(f"{miny}; {maxy}; {minx}; {maxx}")
+
+    bbox = f'{minx},{miny},{maxx},{maxy}'
+    cmr = "https://cmr.earthdata.nasa.gov/search/granules.json?pretty=true&provider=LPDAAC_ECS&page_size=2000&concept_id="
+    concept_ids = {'GEDI01_B.002': 'C1908344278-LPDAAC_ECS',
+                   'GEDI02_A.002': 'C1908348134-LPDAAC_ECS',
+                   'GEDI02_B.002': 'C1908350066-LPDAAC_ECS'}
+    page = 1
+    bbox = bbox.replace(' ', '')
+    cmr_json = r.get(f"{cmr}{concept_ids['GEDI02_A.002']}&bounding_box={bbox}&pageNum={page}").json()
+    if 'feed' in cmr_json:
+        cmr_response = cmr_json['feed']['entry']
+        while len(cmr_response) % 2000 == 0:
+            page += 1
+            cmr_json = r.get(f"{cmr}{concept_ids['GEDI02_A.002']}&bounding_box={bbox}&pageNum={page}").json()
+            if 'feed' in cmr_json:
+                cmr_response += cmr_json['feed']['entry']
+            else:
+                break
+    else:
+        cmr_response = []
+
+    if len(cmr_response) > 0:
+        # h5_lst = [f"{df2_path}/Default_{os.path.splitext(i_file['producer_granule_id'])[0]}.pqt" for i_file in cmr_response]
+        h5_lst = [f"{df2_path}/Filtered_{os.path.splitext(i_file['producer_granule_id'])[0]}.pqt" for i_file in
+                  cmr_response]
+        n_rand = np.arange(len(h5_lst))
+        df2_lst = Parallel(n_jobs=2, prefer='threads')(
+            delayed(read_multi_pqt_power)(
+                h5_lst[i_rand], minx, miny, maxx, maxy
+            ) for i_rand in n_rand
+            # ) for i_rand in tqdm(n_rand, desc="Read pqt")
+        )
+        df2 = pd.concat(df2_lst, axis=0, ignore_index=True)
+
+        if df2.shape[0] > 0:
+            df3 = field_lidar_overlap(df2, df1[['latitude', 'longitude', 'MCH']].values, yx_col1=['lat', 'lon'],
+                                      max_distance=dist, p=2, thres=3,
+                                      metrics=['mean', 'max'], keep_shape2=False)
+            if df3.shape[0] > 0:
+                df3.to_parquet(f"{out_name}_df3.pqt")
+
+
+def footprint_to_dfoverlap_coverage(df1, df2_path, dist, out_name):
+    """
+    match lidar footprints (df2) to given locations in df1
+    :param df1: locations in lat (col: -2), lon (col: -1)
+    :param df2_path: path to dataframe(s) of lidar metrics
+    :param dist: radius to search around locations in df1
+    :param out_name: output file name prefix
+    :return:
+    """
+    start = time.time()
+    miny = np.min(df1.latitude) - dist
+    maxy = np.max(df1.latitude) + dist
+    minx = np.min(df1.longitude) - dist
+    maxx = np.max(df1.longitude) + dist
+    print(f"{miny}; {maxy}; {minx}; {maxx}")
+
+    bbox = f'{minx},{miny},{maxx},{maxy}'
+    cmr = "https://cmr.earthdata.nasa.gov/search/granules.json?pretty=true&provider=LPDAAC_ECS&page_size=2000&concept_id="
+    concept_ids = {'GEDI01_B.002': 'C1908344278-LPDAAC_ECS',
+                   'GEDI02_A.002': 'C1908348134-LPDAAC_ECS',
+                   'GEDI02_B.002': 'C1908350066-LPDAAC_ECS'}
+    page = 1
+    bbox = bbox.replace(' ', '')
+    cmr_json = r.get(f"{cmr}{concept_ids['GEDI02_A.002']}&bounding_box={bbox}&pageNum={page}").json()
+    if 'feed' in cmr_json:
+        cmr_response = cmr_json['feed']['entry']
+        while len(cmr_response) % 2000 == 0:
+            page += 1
+            cmr_json = r.get(f"{cmr}{concept_ids['GEDI02_A.002']}&bounding_box={bbox}&pageNum={page}").json()
+            if 'feed' in cmr_json:
+                cmr_response += cmr_json['feed']['entry']
+            else:
+                break
+    else:
+        cmr_response = []
+
+    if len(cmr_response) > 0:
+        # h5_lst = [f"{df2_path}/Default_{os.path.splitext(i_file['producer_granule_id'])[0]}.pqt" for i_file in cmr_response]
+        h5_lst = [f"{df2_path}/Filtered_{os.path.splitext(i_file['producer_granule_id'])[0]}.pqt" for i_file in
+                  cmr_response]
+        n_rand = np.arange(len(h5_lst))
+        df2_lst = Parallel(n_jobs=2, prefer='threads')(
+            delayed(read_multi_pqt_coverage)(
+                h5_lst[i_rand], minx, miny, maxx, maxy
+            ) for i_rand in n_rand
+            # ) for i_rand in tqdm(n_rand, desc="Read pqt")
+        )
+        df2 = pd.concat(df2_lst, axis=0, ignore_index=True)
+
+        if df2.shape[0] > 0:
+            df3 = field_lidar_overlap(df2, df1[['latitude', 'longitude', 'MCH']].values, yx_col1=['lat', 'lon'],
+                                      max_distance=dist, p=2, thres=3,
+                                      metrics=['mean', 'max'], keep_shape2=False)
+            if df3.shape[0] > 0:
+                df3.to_parquet(f"{out_name}_df3.pqt")
+
+
+if __name__ == "__main__":
+
+    start = time.time()
+    gedi_path = [
+        # "gedi_l2a_filtered"
+        "/access-jpl-xu-sagemaker-01/gedi_data/gedi_l2a_filtered"
+    ]
+    chunk_size = 300
+
+    # miny = 32
+    # maxy = 42
+    # minx = -125
+    # maxx = -114
+    miny = -6
+    maxy = 1
+    minx = -65
+    maxx = -58
+    print(f"{miny}; {maxy}; {minx}; {maxx}")
+
+    bbox = f'{minx},{miny},{maxx},{maxy}'
+    cmr = "https://cmr.earthdata.nasa.gov/search/granules.json?pretty=true&provider=LPDAAC_ECS&page_size=2000&concept_id="
+    concept_ids = {'GEDI01_B.002': 'C1908344278-LPDAAC_ECS',
+                   'GEDI02_A.002': 'C1908348134-LPDAAC_ECS',
+                   'GEDI02_B.002': 'C1908350066-LPDAAC_ECS'}
+    page = 1
+    bbox = bbox.replace(' ', '')
+    cmr_json = r.get(f"{cmr}{concept_ids['GEDI02_A.002']}&bounding_box={bbox}&pageNum={page}").json()
+    if 'feed' in cmr_json:
+        cmr_response = cmr_json['feed']['entry']
+        while len(cmr_response) % 2000 == 0:
+            page += 1
+            cmr_json = r.get(f"{cmr}{concept_ids['GEDI02_A.002']}&bounding_box={bbox}&pageNum={page}").json()
+            if 'feed' in cmr_json:
+                cmr_response += cmr_json['feed']['entry']
+            else:
+                break
+    else:
+        cmr_response = []
+
+    if len(cmr_response) > 0:
+        print(cmr_response)
+        h5_lst = [f"{gedi_path[0]}/Filtered_{os.path.splitext(i_file['producer_granule_id'])[0]}.pqt" for i_file in
+                  cmr_response]
+        n_rand = np.arange(len(h5_lst))
+        df2_lst = Parallel(n_jobs=2, prefer='threads')(
+            delayed(read_multi_pqt_power)(
+                h5_lst[i_rand], minx, miny, maxx, maxy
+            ) for i_rand in n_rand
+            # ) for i_rand in tqdm(n_rand, desc="Read pqt")
+        )
+        df2 = pd.concat(df2_lst, axis=0, ignore_index=True)
+        # df2.to_parquet(f"output/gedi_grids/california_power/gedi_002_l2av2_filtered_df.pqt")
+        df2.to_parquet(
+            f"/access-jpl-xu-sagemaker-01/gedi_data/output/gedi_grids/amazon/gedi_002_l2av2_filtered_df.pqt")
+
+    print(time.time() - start)

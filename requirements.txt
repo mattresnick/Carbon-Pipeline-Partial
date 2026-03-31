@@ -1,0 +1,11 @@
+boto3
+fastparquet
+s3fs
+earthengine-api
+lightgbm
+sklearn
+lightgbm-ray
+ray[all]
+
+
+gdal

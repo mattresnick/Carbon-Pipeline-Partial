@@ -1,0 +1,44 @@
+{
+    "baseURI" : "s3://ctrees-carbon-product/DataExtractions",
+    "vrtRes" : 0.000888,
+    "vrtResName" : "100m",
+    "extractionPurpose" : "ChangeDetection",
+    "specName" : "global_pixel_extraction",
+    "tileSize" : 5,
+    "numWorkers" : 24,
+    
+    "progDBName" : "100m_extraction_progress_CD",
+    "emptyTilesDBName" : "100m_empty_tiles_CD",
+    
+    "genTargetVRTs" : "False",
+    "genDataVRTs" : "False",
+    "extractValues" : "True",
+    "targetMerge": "False",
+    "targetYear": "2020",
+    
+    "targetfList": ["/vsis3/datayyang/data/global_biomass_100m/output/global_agb_100m_combined_mosaic_2020_cog.tif"],
+    "fList": [
+	"/vsis3/ctrees-input-data/HLS/HLS.v2.0/100m/2020/",
+	"/vsis3/ctrees-input-data/HLS/HLS.v2.0/100m/2020/",
+	"/vsis3/ctrees-input-data/HLS/HLS.v2.0/100m/2020/",
+	"/vsis3/ctrees-input-data/HLS/HLS.v2.0/100m/2020/",
+	"/vsis3/ctrees-input-data/HLS/HLS.v2.0/100m/2020/",
+	"/vsis3/ctrees-input-data/alos_palsar/alos_palsar_mosaic_ver2.3.0/100m/2020/",
+	"/vsis3/ctrees-input-data/alos_palsar/alos_palsar_mosaic_ver2.3.0/100m/2020/",
+	"/vsis3/ctrees-input-data/digital_elevation_model/copernicusDEM_GLO30/100m/",
+	"/vsis3/ctrees-input-data/activityDataMask/noChangeMask/"
+    ],
+    "colNames": [
+	"HLS_red",
+	"HLS_nir",
+	"HLS_swir1",
+	"HLS_swir2",
+	"HLS_vi",
+	"ALOS_HH",
+	"ALOS_HV",
+	"DEM",
+	"activity",
+	"agb"
+    ],
+    "targetNames": ["agb"]
+}
